@@ -1,0 +1,153 @@
+namespace vamp_mcp
+
+priv const LATEST: str = "2026-07-28"
+priv const PREVIOUS: str = "2025-11-25"
+priv const VERSIONS: str = r#"["2026-07-28","2025-11-25","2025-06-18","2025-03-26"]"#
+priv const CAPABILITIES: str = r#"{"tools":{"listChanged":false}}"#
+priv const MAX_BODY: u64 = 65536
+
+priv struct Transport {
+    web: bool = false
+    version: str = ""
+    method: str = ""
+    tool: str = ""
+}
+
+priv struct Reply {
+    status: u16 = 200
+    body: str = ""
+}
+
+priv fn failure(id: str, code: i64, message: str, status: u16 = 200, more: str = "") -> Reply {
+    let note = std.json.encode(message)
+    Reply { status, body: "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":$note$more}}" }
+}
+
+priv fn invalid(id: str) -> Reply { failure(id, -32602, "Invalid parameters") }
+
+priv fn success(id: str, fields: str, modern: bool) -> Reply {
+    let extra = if modern { "\"resultType\":\"complete\"," } else { "" }
+    let result = if fields.is_empty() && modern { "\"resultType\":\"complete\"" } else { "$extra$fields" }
+    Reply { body: "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{$result}}" }
+}
+
+priv fn field(obj: std.json.Value, key: str) -> str {
+    let value = obj.get(key) ?? return ""
+    value.as_str() ?? ""
+}
+
+priv fn unique(value: std.json.Value) -> bool {
+    let .Object { keys, .. } = value else { return false }
+    if keys.len() > 64 { return false }
+    let seen: Vec<str> = []
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if seen.contains(key) { return false }
+        seen.push(key.clone())
+    }
+    true
+}
+
+priv fn legacy(version: str) -> bool {
+    version == PREVIOUS || version == "2025-06-18" || version == "2025-03-26"
+}
+
+priv fn unsupported(id: str, version: str) -> Reply {
+    let requested = std.json.encode(version)
+    failure(id, -32022, "Unsupported protocol version", 400, ",\"data\":{\"supported\":$VERSIONS,\"requested\":$requested}")
+}
+
+priv fn info(server: Server) -> str {
+    let name = std.json.encode(server.name)
+    let version = std.json.encode(server.version)
+    "{\"name\":$name,\"version\":$version}"
+}
+
+priv fn initialize(server: Server, id: str, params: std.json.Value) -> Reply {
+    let version = field(params, "protocolVersion")
+    let client = params.get("clientInfo") ?? return invalid(id)
+    let caps = params.get("capabilities") ?? return invalid(id)
+    if version.is_empty() || !unique(client) || !caps.is_object() ||
+       field(client, "name").is_empty() || field(client, "version").is_empty() { return invalid(id) }
+    let chosen = if legacy(version) { version.clone() } else { PREVIOUS }
+    let description = info(server)
+    success(id, "\"protocolVersion\":\"$chosen\",\"serverInfo\":$description,\"capabilities\":$CAPABILITIES", false)
+}
+
+priv fn discovery(server: Server, id: str) -> Reply {
+    let description = info(server)
+    success(id, "\"supportedVersions\":$VERSIONS,\"capabilities\":$CAPABILITIES,\"_meta\":{\"io.modelcontextprotocol/serverInfo\":$description},\"ttlMs\":0,\"cacheScope\":\"private\"", true)
+}
+
+priv fn call_tool(server: Server, id: str, params: std.json.Value, modern: bool) -> Reply needs { Handler } {
+    let name = field(params, "name")
+    let args = params.get("arguments") ?? (std.json.Value.parse("{}") ?? return invalid(id))
+    for tool in server.tools {
+        if tool.name != name { continue }
+        if !accepts(tool, args) { return invalid(id) }
+        let result = Handler.call(name, args)
+        let failed = result is .Error
+        let text = match result {
+            .Text(value) => std.json.encode(value),
+            .Error(note) => std.json.encode(note),
+        }
+        return success(id, "\"content\":[{\"type\":\"text\",\"text\":$text}],\"isError\":$failed", modern)
+    }
+    failure(id, -32602, "Unknown tool")
+}
+
+priv fn route(server: Server, bytes: [u8], via: Transport) -> Reply needs { Handler } {
+    if bytes.len() > MAX_BODY { return failure("null", -32600, "Request too large", 413) }
+    let message = std.json.decode_value_bytes(bytes, 32) ?? return failure("null", -32700, "Parse error", 400)
+    let method = field(message, "method")
+    if !unique(message) || field(message, "jsonrpc") != "2.0" || method.is_empty() ||
+       (try message.get("result")) is .Ok || (try message.get("error")) is .Ok {
+        return failure("null", -32600, "Invalid request", 400)
+    }
+    // Notifications never invoke application code or produce JSON-RPC responses.
+    let key = message.get("id") ?? return Reply { status: 202 }
+    if !key.is_str() && !(key.as_i64() is .Some) { return failure("null", -32600, "Invalid request ID", 400) }
+    let id = key.encode()
+    let params = message.get("params") ?? (std.json.Value.parse("{}") ?? return invalid(id))
+    if !unique(params) { return invalid(id) }
+    let meta = params.get("_meta") ?? (std.json.Value.parse("{}") ?? return invalid(id))
+    if !unique(meta) { return invalid(id) }
+    let version = field(meta, "io.modelcontextprotocol/protocolVersion")
+    if !version.is_empty() && version != LATEST { return unsupported(id, version) }
+    if via.web && !via.version.is_empty() && !legacy(via.version) && via.version != LATEST {
+        return unsupported(id, via.version)
+    }
+    let modern = version == LATEST
+    if via.web && (modern || via.version == LATEST) {
+        if version != via.version || via.method != method ||
+           (method == "tools/call" && via.tool != field(params, "name")) {
+            return failure(id, -32020, "MCP headers do not match request", 400)
+        }
+    }
+    if modern {
+        let caps = meta.get("io.modelcontextprotocol/clientCapabilities") ?? return invalid(id)
+        if !caps.is_object() { return invalid(id) }
+    }
+    if !valid(server) { return failure(id, -32603, "Invalid server configuration", 500) }
+    if method == "initialize" && !modern { return initialize(server, id, params) }
+    if method == "server/discover" && modern { return discovery(server, id) }
+    if method == "ping" { return success(id, "", modern) }
+    if method == "tools/list" {
+        if (try params.get("cursor")) is .Ok { return invalid(id) }
+        let listing = catalog(server)
+        let extra = if modern { ",\"cacheScope\":\"private\",\"ttlMs\":0" } else { "" }
+        return success(id, "\"tools\":[$listing]$extra", modern)
+    }
+    if method == "tools/call" { return call_tool(server, id, params, modern) }
+    failure(id, -32601, "Method not found", if modern { 404u16 } else { 200u16 })
+}
+
+/// Process one already-authorized JSON-RPC message, e.g. a line on a trusted stdio connection.
+/// A notification has no reply. Never print logs to the protocol stream.
+pub fn dispatch(server: Server, message: str) -> Option<str> needs { Handler } {
+    if message.len() > MAX_BODY { return .Some(failure("null", -32600, "Request too large").body) }
+    let bytes = std.bytes.of_str(message)
+    let reply = route(server, bytes.view_of(), .{})
+    if reply.status == 202 { return .None }
+    .Some(reply.body.clone())
+}

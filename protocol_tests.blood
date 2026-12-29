@@ -1,0 +1,91 @@
+namespace vamp_mcp
+
+priv fn sample() -> Server {
+    Server {
+        name: "garden", version: "1.0.0",
+        tools: [
+            .{ name: "site_status", description: "Show public service status", read_only: true },
+            .{ name: "event", description: "Find a public \"event\"", read_only: true, inputs: [
+                .{ name: "id", kind: .Integer },
+                .{ name: "verbose", kind: .Boolean, required: false },
+            ] },
+        ],
+    }
+}
+
+priv layer Demo: Handler {
+    fn call(name: str, args: std.json.Value) -> Outcome {
+        if name == "site_status" { return .Text("Ready") }
+        let id = args.get("id") ?? return .Error("Missing")
+        if id.as_i64() == .Some(7) { return .Text("Meetup\n\"Seven\"") }
+        .Error("Event unavailable")
+    }
+}
+
+priv fn exchange(message: str) -> std.json.Value fails { std.json.Bad } {
+    provide { Demo } {
+        std.json.Value.parse(dispatch(sample(), message) ?? "")?
+    }
+}
+
+test "negotiation, ping, notifications and a single page of schemas" {
+    let init = exchange(r#"{"jsonrpc":"2.0","id":"hi","method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"tester","version":"1"}}}"#)?
+    assert init.get("id")?.as_str() == .Some("hi")
+    let hello = init.get("result")?
+    assert hello.get("protocolVersion")?.as_str() == .Some("2025-11-25")
+    assert hello.get("capabilities")?.get("tools")?.is_object()
+    assert hello.get("serverInfo")?.get("name")?.as_str() == .Some("garden")
+    provide { Demo } {
+        assert dispatch(sample(), r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#) is .None
+    }
+    let ping = exchange(r#"{"jsonrpc":"2.0","id":0,"method":"ping"}"#)?
+    assert ping.get("result")?.is_object() && ping.get("result")?.len() == 0
+    let page = exchange(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)?
+    let tools = page.get("result")?.get("tools")?
+    assert tools.len() == 2
+    let text = tools.encode()
+    assert text.contains(r#""required":["id"]"#) && text.contains(r#""type":"integer""#)
+    assert text.contains(r#""additionalProperties":false"#) && text.contains(r#""readOnlyHint":true"#)
+}
+
+test "registered tool calls preserve escaped values and client-safe failures" {
+    let success = exchange(r#"{"jsonrpc":"2.0","id":"a\"b","method":"tools/call","params":{"name":"event","arguments":{"id":7,"verbose":true}}}"#)?
+    assert success.get("id")?.as_str() == .Some("a\"b")
+    assert success.get("result")?.get("isError")?.as_bool() == .Some(false)
+    assert success.get("result")?.get("content")?.encode().contains(r#"Meetup\n\"Seven\""#)
+    let failed = exchange(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"event","arguments":{"id":1}}}"#)?
+    assert failed.get("result")?.get("isError")?.as_bool() == .Some(true)
+    let no_args = exchange(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"site_status"}}"#)?
+    assert no_args.get("result")?.get("content")?.encode().contains("Ready")
+}
+
+test "unknown names, missing, duplicate, unexpected and mistyped arguments do not reach the app" {
+    for params in [
+        r#"{"name":"private"}"#, r#"{"name":"event"}"#, r#"{"name":"event","arguments":null}"#,
+        r#"{"name":"event","arguments":{"id":7,"id":7}}"#, r#"{"name":"event","arguments":{"id":"7"}}"#,
+        r#"{"name":"event","arguments":{"id":7,"verbose":1}}"#, r#"{"name":"site_status","arguments":{"all":true}}"#,
+    ] {
+        let reply = exchange("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":$params}")?
+        assert reply.get("error")?.get("code")?.as_i64() == .Some(-32602)
+    }
+}
+
+test "malformed frames, ambiguous declarations and unsupported methods fail closed" {
+    for message in ["[]", "null", r#"{"jsonrpc":"2.0","method":"ping","id":null}"#,
+                    r#"{"jsonrpc":"2.0","method":"ping","id":1,"id":2}"#] {
+        assert exchange(message)?.get("error")?.get("code")?.as_i64() == .Some(-32600)
+    }
+    assert exchange("{")?.get("error")?.get("code")?.as_i64() == .Some(-32700)
+    let unknown = exchange(r#"{"jsonrpc":"2.0","method":"resources/list","id":1}"#)?
+    assert unknown.get("error")?.get("code")?.as_i64() == .Some(-32601)
+    let server = sample()
+    server.tools.push(.{ name: "site_status", description: "Duplicate" })
+    assert !valid(server)
+}
+
+test "stateless server discovery carries the server identity and protocol revisions" {
+    let result = exchange(r#"{"jsonrpc":"2.0","id":11,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#)?.get("result")?
+    assert result.get("resultType")?.as_str() == .Some("complete")
+    assert result.get("supportedVersions")?.encode().contains("2026-07-28")
+    assert result.get("_meta")?.get("io.modelcontextprotocol/serverInfo")?.get("name")?.as_str() == .Some("garden")
+}

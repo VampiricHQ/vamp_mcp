@@ -1,0 +1,121 @@
+namespace vamp_mcp
+
+@derive(Copy, Eq)
+pub enum Kind { String, Integer, Boolean, Number }
+
+pub struct Input {
+    name: str
+    kind: Kind
+    description: str = ""
+    required: bool = true
+}
+
+pub struct Tool {
+    name: str
+    description: str
+    inputs: Vec<Input> = []
+    read_only: bool = false
+}
+
+pub struct Server {
+    name: str
+    version: str
+    tools: Vec<Tool>
+}
+
+/// Both branches are client-visible. Keep private diagnostic details in your app.
+pub enum Outcome { Text(str), Error(str) }
+
+/// Only an explicitly registered tool with conforming arguments reaches this layer.
+pub service Handler {
+    fn call(name: str, args: std.json.Value) -> Outcome
+}
+
+priv fn valid_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 128 { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '_' && c != '-' && c != '.' { return false }
+    }
+    true
+}
+
+/// Reject invalid or ambiguous declarations as a unit before serving any calls.
+pub fn valid(server: Server) -> bool {
+    if server.name.trim().is_empty() || server.name.len() > 128 ||
+       server.version.trim().is_empty() || server.version.len() > 128 ||
+       server.tools.len() > 32 { return false }
+    let names: Vec<str> = []
+    for tool in server.tools {
+        if !valid_name(tool.name) || names.contains(tool.name) ||
+           tool.description.trim().is_empty() || tool.description.len() > 1024 ||
+           tool.inputs.len() > 16 { return false }
+        names.push(tool.name.clone())
+        let keys: Vec<str> = []
+        for input in tool.inputs {
+            if !valid_name(input.name) || keys.contains(input.name) || input.description.len() > 256 { return false }
+            keys.push(input.name.clone())
+        }
+    }
+    true
+}
+
+priv fn kind_name(kind: Kind) -> str {
+    match kind {
+        .String => "string",
+        .Integer => "integer",
+        .Boolean => "boolean",
+        .Number => "number",
+    }
+}
+
+priv fn schema(tool: Tool) -> str {
+    let fields: Vec<str> = []
+    let required: Vec<str> = []
+    for input in tool.inputs {
+        let name = std.json.encode(input.name)
+        let kind = kind_name(input.kind)
+        let description = std.json.encode(input.description)
+        fields.push("$name:{\"type\":\"$kind\",\"description\":$description}")
+        if input.required { required.push(input.name.clone()) }
+    }
+    let pairs = std.text.join(fields, ",")
+    let list = std.json.encode(required)
+    "{\"type\":\"object\",\"properties\":{$pairs},\"required\":$list,\"additionalProperties\":false}"
+}
+
+priv fn catalog(server: Server) -> str {
+    let tools: Vec<str> = []
+    for tool in server.tools {
+        let name = std.json.encode(tool.name)
+        let note = std.json.encode(tool.description)
+        let input = schema(tool)
+        let hint = tool.read_only
+        tools.push("{\"name\":$name,\"description\":$note,\"inputSchema\":$input,\"annotations\":{\"readOnlyHint\":$hint}}")
+    }
+    std.text.join(tools, ",")
+}
+
+priv fn fits(kind: Kind, value: std.json.Value) -> bool {
+    match kind {
+        .String => value.is_str(),
+        .Integer => value.as_i64() is .Some,
+        .Boolean => value.is_bool(),
+        .Number => value.as_f64() is .Some,
+    }
+}
+
+priv fn accepts(tool: Tool, args: std.json.Value) -> bool {
+    if !args.is_object() || args.len() > tool.inputs.len() { return false }
+    let found = 0u64
+    for input in tool.inputs {
+        if (try args.get(input.name)) is .Ok(value) {
+            if !fits(input.kind, value) { return false }
+            found += 1
+        } else if input.required {
+            return false
+        }
+    }
+    // An unknown key or duplicate occurrence cannot increase found.
+    found == args.len()
+}

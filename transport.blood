@@ -1,0 +1,62 @@
+namespace vamp_mcp
+
+/// An app makes a fresh authorization decision per request. Empty origin excludes browsers.
+pub struct Access {
+    authorized: bool = false
+    origin: str = ""
+}
+
+priv fn headers_ok(req: http.Request, access: Access) -> bool {
+    let span = req.head.headers
+    let off = span.off.to_u64()
+    let text = http.text(req.rx.view_of(), off, off + span.len.to_u64()) ?? return false
+    let seen: Vec<str> = []
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        let field = line.split_once(":") ?? return false
+        if field.before.trim() != field.before { return false }
+        for name in ["Host", "Authorization", "Cookie", "Origin", "Content-Type", "Accept",
+                     "MCP-Protocol-Version", "Mcp-Method", "Mcp-Name"] {
+            if !field.before.eq_ignore_ascii_case(name) { continue }
+            if seen.contains(name) { return false }
+            seen.push(name.clone())
+            if name == "Origin" {
+                if access.origin.is_empty() || access.origin == "*" || access.origin == "null" ||
+                   field.after.trim() != access.origin { return false }
+            }
+        }
+    }
+    true
+}
+
+priv fn mime(value: str) -> str {
+    if (try value.split_once(";")) is .Ok(parts) { return parts.before.trim() }
+    value.trim()
+}
+
+priv fn accepts_json(header: str) -> bool {
+    for part in header.split(",") {
+        let name = mime(part)
+        if name.eq_ignore_ascii_case("application/json") || name == "*/*" { return true }
+    }
+    false
+}
+
+/// Stateless MCP Streamable HTTP, with one JSON response per POST and no SSE or session IDs.
+pub fn respond(req: http.Request, server: Server, access: Access = .{}) -> http.Response needs { Handler } {
+    if req.method() != .Post { return http.Response.wrong_method("POST") }
+    if !access.authorized || !headers_ok(req, access) { return http.Response.status(403) }
+    if !mime(req.header("Content-Type") ?? "").eq_ignore_ascii_case("application/json") {
+        return http.Response.status(415)
+    }
+    if !accepts_json(req.header("Accept") ?? "*/*") { return http.Response.status(406) }
+    let transport = Transport {
+        web: true,
+        version: req.header("MCP-Protocol-Version") ?? "",
+        method: req.header("Mcp-Method") ?? "",
+        tool: req.header("Mcp-Name") ?? "",
+    }
+    let reply = route(server, req.body_bytes(), transport)
+    if reply.status == 202 { return http.Response.empty(202) }
+    http.Response.text(reply.status, reply.body.clone()).with_content_type("application/json").with_header("Cache-Control", "no-store")
+}

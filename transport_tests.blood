@@ -1,0 +1,60 @@
+namespace vamp_mcp
+
+priv layer DemoApp(allowed: bool): http.App needs { Handler } {
+    fn routes(mut router: http.RouterBuilder) fails { http.RouteConflict } {
+        router.add(.Post, "/mcp", 1)?
+        router.add(.Get, "/mcp", 2)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if !allowed { return respond(req, sample()) }
+        respond(req, sample(), .{ authorized: true, origin: "https://garden.example" })
+    }
+}
+
+priv const JSON_HEADERS: str = "Accept: application/json, text/event-stream\r\nContent-Type: application/json; charset=utf-8\r\n"
+priv const PING: str = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#
+
+test "HTTP access is denied by default and browser origins must match exactly once" {
+    provide { Demo, DemoApp(false) } {
+        assert http.call(.Post, "/mcp", JSON_HEADERS, PING).status == 403
+    }
+    provide { Demo, DemoApp(true) } {
+        let good = "Origin: https://garden.example\r\n"
+        let bad = "origin: https://other.example\r\n"
+        assert http.call(.Post, "/mcp", "$JSON_HEADERS$bad", PING).status == 403
+        assert http.call(.Post, "/mcp", "$JSON_HEADERS$good$bad", PING).status == 403
+        assert http.call(.Post, "/mcp", "$JSON_HEADERS$good", PING).status == 200
+        assert http.call(.Post, "/mcp", "Content-Type: text/plain\r\n", PING).status == 415
+        assert http.call(.Post, "/mcp", "Content-Type: application/json\r\nAccept: text/html\r\n", PING).status == 406
+        assert http.call(.Get, "/mcp").status == 405
+    }
+}
+
+test "HTTP notifications have no body and requests negotiate the protocol revision" {
+    provide { Demo, DemoApp(true) } {
+        let note = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+        assert http.call(.Post, "/mcp", JSON_HEADERS, note).status == 202
+        let reply = http.call(.Post, "/mcp", JSON_HEADERS, PING)
+        assert reply.status == 200 && reply.content_type == "application/json" && reply.headers.contains("no-store")
+        let .Text(body) = reply.body else { assert false; return }
+        assert std.json.Value.parse(body)?.get("result")?.is_object()
+        let bad_version = "MCP-Protocol-Version: bad\r\n"
+        assert http.call(.Post, "/mcp", "$JSON_HEADERS$bad_version", PING).status == 400
+        assert http.call(.Post, "/mcp", JSON_HEADERS, "{").status == 400
+    }
+}
+
+test "modern HTTP calls require version, method and tool headers to match the body" {
+    provide { Demo, DemoApp(true) } {
+        let message = r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"site_status","_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#
+        let meta = "MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/call\r\n"
+        assert http.call(.Post, "/mcp", JSON_HEADERS, message).status == 400
+        assert http.call(.Post, "/mcp", "$JSON_HEADERS$meta", message).status == 400
+        let name = "Mcp-Name: site_status\r\n"
+        let reply = http.call(.Post, "/mcp", "$JSON_HEADERS$meta$name", message)
+        assert reply.status == 200
+        let .Text(body) = reply.body else { assert false; return }
+        assert body.contains("Ready") && body.contains("complete")
+    }
+}
