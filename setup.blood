@@ -1,0 +1,5 @@
+namespace vamp_mcp.setup
+
+pub const SUMMARY: str = ""
+
+// The app chooses tool handlers, routes and authorization.

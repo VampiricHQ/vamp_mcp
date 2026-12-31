@@ -4,6 +4,8 @@ Give an assistant a small set of app operations. One Blood declaration describes
 
 ## Install
 
+The CLI skips the [local setup](https://github.com/VampiricHQ/web/blob/main/CONTRIBUTING.md#extension-setup) prompt because [setup.blood](setup.blood) declares no tasks. Register tools and choose an authorization policy before exposing a route.
+
 In a Vampiric app using Blood 0.0.24, run `vamp add mcp`. Review the generated `app/services/vamp_mcp.blood` and the package lock. The starter includes a read-only `site_status` tool. It denies access by default and leaves routing to your app.
 
 For the package alone, run `blood pkg add github:VampiricHQ/vamp_mcp@v0.0.1 --caps Clock,Fs,Net,Process,Random,Scheduler`. The HTTP dependency uses the same capability grants as a generated Vampiric application.
